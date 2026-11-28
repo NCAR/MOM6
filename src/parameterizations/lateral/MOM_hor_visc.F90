@@ -88,6 +88,7 @@ type, public :: hor_visc_CS ; private
   logical :: use_Leithy      !< If true, use a biharmonic form of 2D Leith
                              !! nonlinear eddy viscosity with harmonic backscatter.
                              !! Ah is the background. Leithy = Leith+E
+  logical :: use_beta_in_Leithy !< If true, includes the beta term in the Leith+E scheme
   real    :: c_K             !< Fraction of energy dissipated by the biharmonic term
                              !! that gets backscattered in the Leith+E scheme. [nondim]
   logical :: smooth_Ah       !< If true (default), then Ah and m_leithy are smoothed.
@@ -1054,6 +1055,16 @@ subroutine horizontal_viscosity(u, v, h, uh, vh, diffu, diffv, MEKE, VarMix, G, 
           vort_xy_dy_smooth(I,j) = DX_dyBu * &
                       ((vort_xy_smooth(I,J) * G%IdxCv(i,J)) - (vort_xy_smooth(I,J-1) * G%IdxCv(i,J-1)))
         enddo ; enddo
+
+        ! Add in beta for Leith+E
+        if (CS%use_beta_in_Leithy) then
+          do J=js-2,Jeq+1 ; do i=is-1,ie+1
+            vort_xy_dx_smooth(i,J) = vort_xy_dx_smooth(i,J) + 0.5 * ( G%dF_dx(i,j) + G%dF_dx(i,j+1))
+          enddo ; enddo
+          do j=js-1,je+1 ; do I=is-2,Ieq+1
+            vort_xy_dy_smooth(I,j) = vort_xy_dy_smooth(I,j) + 0.5 * ( G%dF_dy(i,j) + G%dF_dy(i+1,j))
+          enddo ; enddo
+        endif ! CS%use_beta_in_Leithy
       endif ! If Leithy
 
       ! Laplacian of vorticity
@@ -2710,6 +2721,9 @@ subroutine hor_visc_init(Time, G, GV, US, param_file, diag, CS, ADp)
                    "LAPLACIAN and BIHARMONIC must both be True when USE_LEITHY=True.")
     endif
   endif
+  call get_param(param_file, mdl, "USE_BETA_IN_LEITHY", CS%use_beta_in_Leithy, &
+                 "If true, include the beta term in the Leith+E nonlinear eddy viscosity.", &
+                 default=.false., do_not_log=.not.CS%use_Leithy)
   call get_param(param_file, mdl, "LEITHY_CK", CS%c_K, &
                  "Fraction of biharmonic dissipation that gets backscattered, "//&
                  "in Leith+E.", units="nondim", default=1.0, do_not_log=.not.CS%use_Leithy)
