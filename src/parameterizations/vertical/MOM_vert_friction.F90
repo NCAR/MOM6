@@ -197,7 +197,7 @@ subroutine vertNLstress(ui, vi, hbl_h, h, forces, dt, lpost, Cemp_NL, G, GV, US,
                            intent(inout) :: ui     !< Zonal velocity to be incremented [L T-1 ~> m s-1]
   real, dimension(SZI_(G),SZJB_(G),SZK_(GV)), &
                            intent(inout) :: vi     !< Meridional velocity to be incremented [L T-1 ~> m s-1]
-  real, dimension(SZI_(G),SZJ_(G)), intent(inout) :: hbl_h !<  boundary layer depth [H ~> m]
+  real, dimension(SZI_(G),SZJ_(G)), intent(inout) :: hbl_h !<  boundary layer depth [H ~> m or kg m-2]
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
                            intent(in) :: h       !< Layer thicknesses [H ~> m or kg m-2]
   type(mech_forcing),      intent(in) :: forces  !< A structure with the driving mechanical forces
@@ -210,8 +210,8 @@ subroutine vertNLstress(ui, vi, hbl_h, h, forces, dt, lpost, Cemp_NL, G, GV, US,
   type(wave_parameters_CS), pointer   :: Waves   !< Container for wave/Stokes information
 
   ! local variables
-  real, dimension(SZIB_(G),SZJ_(G))  :: hbl_u   !< boundary layer depth (u-pts) [H ~> m]
-  real, dimension(SZI_(G),SZJB_(G))  :: hbl_v   !< boundary layer depth (v-pts) [H ~> m]
+  real, dimension(SZIB_(G),SZJ_(G))  :: hbl_u   !< boundary layer depth (u-pts) [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJB_(G))  :: hbl_v   !< boundary layer depth (v-pts) [H ~> m or kg m-2]
   real, dimension(SZIB_(G),SZJ_(G))  :: taux_u  !< kinematic zonal wind stress (u-pts) [L Z T-2 ~> m2 s-2]
   real, dimension(SZI_(G),SZJB_(G))  :: tauy_v  !< kinematic merid wind stress (v-pts) [L Z T-2 ~> m2 s-2]
   real, dimension(SZIB_(G),SZJ_(G),SZK_(GV)) :: uE_u    !< zonal Eulerian u-pts [L T-1 ~> m s-1]
@@ -226,9 +226,11 @@ subroutine vertNLstress(ui, vi, hbl_h, h, forces, dt, lpost, Cemp_NL, G, GV, US,
   real, dimension(SZI_(G) ,SZJ_(G),SZK_(GV)+1) :: Omega_tau2w !< angle stress to wind  (h-pts) [rad]
   real, dimension(SZI_(G) ,SZJ_(G),SZK_(GV)+1) :: Omega_s2w   !< angle Eulerian shear to wind (h-pts) [rad]
   real :: omega_tmp, omega_s2x, omega_tau2x                   !< temporary angle wrt the x axis [rad]
+  real :: I_hbl_u      !< The inverse of the u-point boundary layer depth [H-1 ~> m-1 or m2 kg-1]
+  real :: I_hbl_v      !< The inverse of the v-point boundary layer depth [H-1 ~> m-1 or m2 kg-1]
   real :: Irho0        !< Inverse of the mean density [R-1 ~> m3 kg-1]
-  real :: pi           !< ! The ratio of the circumference of a circle to its diameter [nondim]
-  real :: tmp_u, tmp_v !< temporary ocean mask weights on u and v points [nondim]
+  real :: pi           !< The ratio of the circumference of a circle to its diameter [nondim]
+  real :: I_mask_u, I_mask_v !< Inverses of the sum of the mask values on neighboring u or v points [nondim]
   real :: sigma        !< temporary normalize boundary layer coordinate [nondim]
   real :: Gat1, Gsig, dGdsig !< Shape parameters [nondim]
   real :: du, dv       !< Intermediate velocity differences [L T-1 ~> m s-1]
@@ -260,8 +262,13 @@ subroutine vertNLstress(ui, vi, hbl_h, h, forces, dt, lpost, Cemp_NL, G, GV, US,
       taux_u(I,j)  = forces%taux(I,j) * Irho0
       if ( (G%mask2dCu(I,j) > 0.5) ) then
         ! h to u-pts
-        tmp_u  = MAX (1.0 ,(G%mask2dT(i,j) + G%mask2dT(i+1,j) ) )
-        hbl_u(I,j) = ((G%mask2dT(i,j) * hbl_h(i,j)) + (G%mask2dT(i+1,j) * hbl_h(i+1,j))) / tmp_u
+        if ((G%mask2dT(i,j) + G%mask2dT(i+1,j)) > 0.0) then
+          hbl_u(I,j) = ((G%mask2dT(i,j) * hbl_h(i,j)) + (G%mask2dT(i+1,j) * hbl_h(i+1,j))) / &
+                       (G%mask2dT(i,j) + G%mask2dT(i+1,j))
+          I_hbl_u = 0.0 ; if (hbl_u(I,j) > 0.0) I_hbl_u = 1.0 / hbl_u(I,j)
+        else
+          hbl_u(I,j) = 0.0 ; I_hbl_u = 0.0
+        endif
         depth   = 0.
         Gat1  = 0.
         do k=1, nz
@@ -269,10 +276,10 @@ subroutine vertNLstress(ui, vi, hbl_h, h, forces, dt, lpost, Cemp_NL, G, GV, US,
           depth = depth + 0.5*CS%h_u(I,j,k)
           uE_u(I,j,k) = ui(I,j,k) - waves%Us_x(I,j,k)
           if ( depth < hbl_u(I,j) )     then
-            sigma = depth / hbl_u(i,j)
+            sigma = depth * I_hbl_u
             call cvmix_kpp_composite_Gshape(sigma,Gat1,Gsig,dGdsig)
             ! nonlocal boundary-layer increment
-            uInc_u(I,j,k)  = -dt * Cemp_NL * taux_u(I,j) * dGdsig / (hbl_u(I,j) * GV%H_to_Z)
+            uInc_u(I,j,k)  = -dt * Cemp_NL * taux_u(I,j) * dGdsig * GV%Z_to_H * I_hbl_u
             ui(I,j,k) = ui(I,j,k) + uInc_u(I,j,k)
           else
             uInc_u(I,j,k) = 0.0
@@ -294,8 +301,13 @@ subroutine vertNLstress(ui, vi, hbl_h, h, forces, dt, lpost, Cemp_NL, G, GV, US,
       tauy_v(i,J)  = forces%tauy(i,J) * Irho0
       if ( (G%mask2dCv(i,J) > 0.5) ) then
         ! h to v-pts
-        tmp_v  = max( 1.0 ,(G%mask2dT(i,j) + G%mask2dT(i,j+1)))
-        hbl_v(i,J) = (G%mask2dT(i,j) * hbl_h(i,J) + G%mask2dT(i,j+1) * hbl_h(i,j+1)) / tmp_v
+        if ((G%mask2dT(i,j) + G%mask2dT(i,j+1)) > 0.0) then
+          hbl_v(i,J) = (G%mask2dT(i,j) * hbl_h(i,J) + G%mask2dT(i,j+1) * hbl_h(i,j+1)) / &
+                       (G%mask2dT(i,j) + G%mask2dT(i,j+1))
+          I_hbl_v = 0.0 ; if (hbl_v(i,J) > 0.0) I_hbl_v = 1.0 / hbl_v(i,J)
+        else
+          hbl_v(i,J) = 0.0 ; I_hbl_v = 0.0
+        endif
         depth = 0.
         Gat1  = 0.
         do k=1, nz
@@ -303,10 +315,10 @@ subroutine vertNLstress(ui, vi, hbl_h, h, forces, dt, lpost, Cemp_NL, G, GV, US,
           depth = depth + 0.5* CS%h_v(i,J,k)
           vE_v(i,J,k) = vi(i,J,k) - waves%Us_y(i,J,k)
           if ( depth < hbl_v(i,J) )    then
-            sigma = depth / hbl_v(i,J)
+            sigma = depth * I_hbl_v
             call cvmix_kpp_composite_Gshape(sigma,Gat1,Gsig,dGdsig)
             ! nonlocal boundary-layer increment
-            vInc_v(i,J,k) = -dt * Cemp_NL * tauy_v(i,J) * dGdsig / (hbl_v(i,J) * GV%H_to_Z)
+            vInc_v(i,J,k) = -dt * Cemp_NL * tauy_v(i,J) * dGdsig * GV%Z_to_H * I_hbl_v
             vi(i,J,k) = vi(i,J,k) + vInc_v(i,J,k)
           else
             vInc_v(i,J,k)  = 0.0
@@ -336,14 +348,27 @@ subroutine vertNLstress(ui, vi, hbl_h, h, forces, dt, lpost, Cemp_NL, G, GV, US,
       do i = is,ie
         if (G%mask2dT(i,j) > 0.5)  then
           ! u to h-pts
-          tmp_u  = max( 1.0 ,(G%mask2dCu(i,j) + G%mask2dCu(i-1,j)))
+          if ((G%mask2dCu(I,j) + G%mask2dCu(I-1,j)) <= 1.0) then
+            I_mask_u = 1.0
+          elseif ((G%mask2dCu(I,j) + G%mask2dCu(I-1,j)) >= 2.0) then
+            I_mask_u = 0.5
+          else  ! This case will probably never be exercised, but floating point comparisons can get wierd.
+            I_mask_u = 1.0 / (G%mask2dCu(I,j) + G%mask2dCu(I-1,j))
+          endif
           ! v to h-pts
-          tmp_v  = max( 1.0 ,(G%mask2dCv(i,j) + G%mask2dCv(i,j-1)))
+          if ((G%mask2dCv(i,J) + G%mask2dCv(i,J-1)) <= 1.0) then
+            I_mask_v = 1.0
+          elseif ((G%mask2dCv(i,J) + G%mask2dCv(i,J-1)) >= 2.0) then
+            I_mask_v = 0.5
+          else  ! This case will probably never be exercised, but floating point comparisons can get wierd.
+            I_mask_v = 1.0 / (G%mask2dCv(i,J) + G%mask2dCv(i,J-1))
+          endif
+
           do k = 1,nz
-            uE_h(i,j,k)   = (G%mask2dCu(i,j) *   uE_u(i,j,k) + G%mask2dCu(i-1,j) *   uE_u(i-1,j,k)) / tmp_u
-            uInc_h(i,j,k) = (G%mask2dCu(i,j) * uInc_u(i,j,k) + G%mask2dCu(i-1,j) * uInc_u(i-1,j,k)) / tmp_u
-            vE_h(i,j,k)   = (G%mask2dCv(i,j) *   vE_v(i,j,k) + G%mask2dCv(i,j-1) *   vE_v(i,j-1,k)) / tmp_v
-            vInc_h(i,j,k) = (G%mask2dCv(i,j) * vInc_v(i,j,k) + G%mask2dCv(i,j-1) * vInc_v(i,j-1,k)) / tmp_v
+            uE_h(i,j,k)   = (G%mask2dCu(I,j) *   uE_u(I,j,k) + G%mask2dCu(I-1,j) *   uE_u(I-1,j,k)) * I_mask_u
+            uInc_h(i,j,k) = (G%mask2dCu(I,j) * uInc_u(I,j,k) + G%mask2dCu(I-1,j) * uInc_u(I-1,j,k)) * I_mask_u
+            vE_h(i,j,k)   = (G%mask2dCv(i,J) *   vE_v(i,J,k) + G%mask2dCv(i,J-1) *   vE_v(i,J-1,k)) * I_mask_v
+            vInc_h(i,j,k) = (G%mask2dCv(i,J) * vInc_v(i,J,k) + G%mask2dCv(i,J-1) * vInc_v(i,J-1,k)) * I_mask_v
           enddo
           do k = 1,nz
             kp1 = min( nz , k+1)
