@@ -179,7 +179,8 @@ contains
 
 !> Integrates forward-in-time the MEKE eddy energy equation.
 !! See \ref section_MEKE_equations.
-subroutine step_forward_MEKE(MEKE, h, SN_u, SN_v, visc, dt, G, GV, US, CS, hu, hv, u, v, tv, Time)
+subroutine step_forward_MEKE(MEKE, h, SN_u, SN_v, visc, dt, G, GV, US, CS, hu, hv, u, v, tv, Time, &
+                             MEKE_in_dynamics)
   type(MEKE_type),                          intent(inout) :: MEKE !< MEKE data.
   type(ocean_grid_type),                    intent(inout) :: G    !< Ocean grid.
   type(verticalGrid_type),                  intent(in)    :: GV   !< Ocean vertical grid structure.
@@ -190,12 +191,19 @@ subroutine step_forward_MEKE(MEKE, h, SN_u, SN_v, visc, dt, G, GV, US, CS, hu, h
   type(vertvisc_type),                      intent(in)    :: visc !< The vertical viscosity type.
   real,                                     intent(in)    :: dt   !< Model(baroclinic) time-step [T ~> s].
   type(MEKE_CS),                            intent(inout) :: CS   !< MEKE control structure.
-  real, dimension(SZIB_(G),SZJ_(G),SZK_(GV)), intent(in)  :: hu   !< hu = u * h * dy at u grid points [H L2 T-1 ~> m3 s-1 or kg s-1]
-  real, dimension(SZI_(G),SZJB_(G),SZK_(GV)), intent(in)  :: hv   !< hv = v * h * dx at v grid points [H L2 T-1 ~> m3 s-1 or kg s-1]
+  real, dimension(SZIB_(G),SZJ_(G),SZK_(GV)), intent(in)  :: hu   !< When MEKE_in_dynamics = True, hu = u * h * dy at u
+                                                                  !! grid points [H L2 T-1 ~> m3 s-1 or kg s-1]. When
+                                                                  !! MEKE_in_dynamics = False, hu = accumulated
+                                                                  !! zonal mass flux [H L2 ~> m3 or kg]
+  real, dimension(SZI_(G),SZJB_(G),SZK_(GV)), intent(in)  :: hv   !< When MEKE_in_dynamics = True, hv = v * h * dx at v
+                                                                  !! grid points [H L2 T-1 ~> m3 s-1 or kg s-1]. When
+                                                                  !! MEKE_in_dynamics = False, hv = accumulated
+                                                                  !! meridional mass flux [H L2 ~> m3 or kg]
   real, dimension(SZIB_(G),SZJ_(G),SZK_(GV)), intent(inout) :: u  !< Zonal velocity [L T-1 ~> m s-1]
   real, dimension(SZI_(G),SZJB_(G),SZK_(GV)), intent(inout) :: v  !< Meridional velocity [L T-1 ~> m s-1]
   type(thermo_var_ptrs),                    intent(in)    :: tv   !< Type containing thermodynamic variables
   type(time_type),                          intent(in)    :: Time !< The time used for interpolating EKE
+  logical,                                  intent(in)    :: MEKE_in_dynamics !< controls meaning of {hu,hv} arguments
 
   ! Local variables
   real, dimension(SZI_(G),SZJ_(G)) :: &
@@ -309,8 +317,8 @@ subroutine step_forward_MEKE(MEKE, h, SN_u, SN_v, visc, dt, G, GV, US, CS, hu, h
       do j=js,je ; do I=is-1,ie
         baroHu(I,j) = 0.
       enddo ; enddo
-      if (CS%MEKE_advection_dt_bug) then
-        ! This code uses uhtr, which incorrectly accumulates across thermodynamic timesteps
+      if (CS%MEKE_advection_dt_bug .or. (.not. MEKE_in_dynamics)) then
+        ! This code uses uhtr, which accumulates across thermodynamic timesteps
         do k=1,nz
           do j=js,je ; do I=is-1,ie
             baroHu(I,j) = baroHu(I,j) + hu(I,j,k) * GV%H_to_RZ
@@ -329,8 +337,8 @@ subroutine step_forward_MEKE(MEKE, h, SN_u, SN_v, visc, dt, G, GV, US, CS, hu, h
       do J=js-1,je ; do i=is,ie
         baroHv(i,J) = 0.
       enddo ; enddo
-      if (CS%MEKE_advection_dt_bug) then
-        ! This code uses vhtr, which incorrectly accumulates across thermodynamic timesteps
+      if (CS%MEKE_advection_dt_bug .or. (.not. MEKE_in_dynamics)) then
+        ! This code uses vhtr, which accumulates across thermodynamic timesteps
         do k=1,nz
           do J=js-1,je ; do i=is,ie
             baroHv(i,J) = baroHv(i,J) + hv(i,J,k) * GV%H_to_RZ
@@ -343,7 +351,7 @@ subroutine step_forward_MEKE(MEKE, h, SN_u, SN_v, visc, dt, G, GV, US, CS, hu, h
           enddo ; enddo
         enddo
         do J=js-1,je ; do i=is,ie
-            baroHv(i,J) = baroHv(i,J) * GV%H_to_RZ * sdt
+          baroHv(i,J) = baroHv(i,J) * GV%H_to_RZ * sdt
         enddo ; enddo
       endif
       if (CS%MEKE_advection_bug) then
@@ -1386,6 +1394,8 @@ logical function MEKE_init(Time, G, GV, US, param_file, diag, dbcomms_CS, CS, ME
                                                       ! has a field named MEKE
   integer :: file_ind
   logical :: MEKE_Le_initialize
+  logical :: enable_bugs  ! If true, the defaults for recently added bug-fix flags are set to
+                          ! recreate the bugs, or if false bugs are only used if actively selected.
   character(len=16) :: eke_source_str
   integer :: i, j, is, ie, js, je, isd, ied, jsd, jed
   logical :: laplacian, biharmonic, coldStart
@@ -1635,10 +1645,12 @@ logical function MEKE_init(Time, G, GV, US, param_file, diag, dbcomms_CS, CS, ME
                  "If true, recover a bug in the calculation of the barotropic transport for "//&
                  "the advection of MEKE.  With the bug, only the transports in the deepest "//&
                  "layer are used.", default=.false., do_not_log=(CS%MEKE_advection_factor<=0.))
+  call get_param(param_file, mdl, "ENABLE_BUGS_BY_DEFAULT", enable_bugs, &
+                 default=.true., do_not_log=.true.)  ! This is logged from MOM.F90.
   call get_param(param_file, mdl, "MEKE_ADVECTION_DT_BUG", CS%MEKE_advection_dt_bug, &
                  "If true, recover a bug in the calculation of the barotropic transport for "//&
                  "the advection of MEKE.  With the bug, transport accumulated across substeps "//&
-                 "of a thermodynamic timestep is used.", default=.false., &
+                 "of a thermodynamic timestep is used.", default=enable_bugs, &
                  do_not_log=(CS%MEKE_advection_factor<=0.))
   meke_advection_dt_bug = CS%MEKE_advection_dt_bug
   call get_param(param_file, mdl, "MEKE_TOPOGRAPHIC_BETA", CS%MEKE_topographic_beta, &

@@ -1478,13 +1478,15 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
   call diag_update_remap_grids(CS%diag)
 
   if (CS%useMEKE .and. CS%MEKE_in_dynamics) then
-    call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
-                           CS%visc, dt, G, GV, US, CS%MEKE_CSp, CS%uh, CS%vh, &
-                           CS%u, CS%v, CS%tv, Time_local)
-  elseif (CS%useMEKE .and. CS%MEKE_in_dynamics .and. CS%meke_advection_dt_bug) then
-    call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
-                           CS%visc, dt, G, GV, US, CS%MEKE_CSp, CS%uhtr, CS%vhtr, &
-                           CS%u, CS%v, CS%tv, Time_local)
+    if (CS%meke_advection_dt_bug) then
+      call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
+                             CS%visc, dt, G, GV, US, CS%MEKE_CSp, CS%uhtr, CS%vhtr, &
+                             CS%u, CS%v, CS%tv, Time_local, CS%MEKE_in_dynamics)
+    else
+      call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
+                             CS%visc, dt, G, GV, US, CS%MEKE_CSp, CS%uh, CS%vh, &
+                             CS%u, CS%v, CS%tv, Time_local, CS%MEKE_in_dynamics)
+    endif
   endif
   call disable_averaging(CS%diag)
 
@@ -1656,13 +1658,9 @@ subroutine step_MOM_tracer_dyn(CS, G, GV, US, h, Time_local)
   call cpu_clock_end(id_clock_tracer) ; call cpu_clock_end(id_clock_thermo)
 
   if (CS%useMEKE .and. (.not. CS%MEKE_in_dynamics)) then
-    call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
-                           CS%visc, CS%t_dyn_rel_adv, G, GV, US, CS%MEKE_CSp, CS%uh, CS%vh, &
-                           CS%u, CS%v, CS%tv, Time_local)
-  elseif (CS%useMEKE .and. (.not. CS%MEKE_in_dynamics) .and. CS%meke_advection_dt_bug) then
-    call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
-                           CS%visc, CS%t_dyn_rel_adv, G, GV, US, CS%MEKE_CSp, CS%uhtr, CS%vhtr, &
-                           CS%u, CS%v, CS%tv, Time_local)
+      call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
+                             CS%visc, CS%t_dyn_rel_adv, G, GV, US, CS%MEKE_CSp, CS%uhtr, CS%vhtr, &
+                             CS%u, CS%v, CS%tv, Time_local, CS%MEKE_in_dynamics)
   endif
 
   if (associated(CS%tv%T)) then
