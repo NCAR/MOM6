@@ -1644,6 +1644,12 @@ subroutine step_MOM_tracer_dyn(CS, G, GV, US, h, Time_local)
   call disable_averaging(CS%diag)
   call cpu_clock_end(id_clock_diagnostics) ; call cpu_clock_end(id_clock_other)
 
+  if (CS%useMEKE .and. (.not. CS%MEKE_in_dynamics) .and. (.not. CS%meke_advection_dt_bug)) then
+    call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
+                          CS%visc, CS%t_dyn_rel_adv, G, GV, US, CS%MEKE_CSp, CS%uhtr, CS%vhtr, &
+                          CS%u, CS%v, CS%tv, Time_local, CS%MEKE_in_dynamics)
+  endif
+
   ! Reset the accumulated transports to 0 and record that the dynamics
   ! and advective times now agree.
   call cpu_clock_begin(id_clock_thermo) ; call cpu_clock_begin(id_clock_tracer)
@@ -1657,10 +1663,10 @@ subroutine step_MOM_tracer_dyn(CS, G, GV, US, h, Time_local)
   CS%t_dyn_rel_adv = 0.0
   call cpu_clock_end(id_clock_tracer) ; call cpu_clock_end(id_clock_thermo)
 
-  if (CS%useMEKE .and. (.not. CS%MEKE_in_dynamics)) then
-      call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
-                             CS%visc, CS%t_dyn_rel_adv, G, GV, US, CS%MEKE_CSp, CS%uhtr, CS%vhtr, &
-                             CS%u, CS%v, CS%tv, Time_local, CS%MEKE_in_dynamics)
+  if (CS%useMEKE .and. (.not. CS%MEKE_in_dynamics) .and. CS%meke_advection_dt_bug) then
+    call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
+                          CS%visc, CS%t_dyn_rel_adv, G, GV, US, CS%MEKE_CSp, CS%uhtr, CS%vhtr, &
+                          CS%u, CS%v, CS%tv, Time_local, CS%MEKE_in_dynamics)
   endif
 
   if (associated(CS%tv%T)) then

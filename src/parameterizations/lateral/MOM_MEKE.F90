@@ -1650,8 +1650,9 @@ logical function MEKE_init(Time, G, GV, US, param_file, diag, dbcomms_CS, CS, ME
   call get_param(param_file, mdl, "MEKE_ADVECTION_DT_BUG", CS%MEKE_advection_dt_bug, &
                  "If true, recover a bug in the calculation of the barotropic transport for "//&
                  "the advection of MEKE.  With the bug, transport accumulated across substeps "//&
-                 "of a thermodynamic timestep is used.", default=enable_bugs, &
-                 do_not_log=(CS%MEKE_advection_factor<=0.))
+                 "of a thermodynamic timestep is used. With the bug and when MEKE is stepped "//&
+                 "on the thermodynamic timestep, advection uses zeroed-out versions of uhtr & vhtr, "//&
+                 "i.e. no advection.", default=enable_bugs, do_not_log=(CS%MEKE_advection_factor<=0.))
   meke_advection_dt_bug = CS%MEKE_advection_dt_bug
   call get_param(param_file, mdl, "MEKE_TOPOGRAPHIC_BETA", CS%MEKE_topographic_beta, &
                  "A scale factor to determine how much topographic beta is weighed in " //&
