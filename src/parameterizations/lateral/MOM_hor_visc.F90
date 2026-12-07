@@ -625,7 +625,7 @@ subroutine horizontal_viscosity_block(u, v, h, uh, vh, diffu, diffv, MEKE, VarMi
   ! Set the halo sizes used for the vorticity calculations.
   if ((CS%Leith_Kh) .or. (CS%Leith_Ah) .or. (CS%use_Leithy)) then
     js_vort = js_Kh-2 ; je_vort = Jeq+2 ; is_vort = is_Kh-2 ; ie_vort = Ieq+2
-    if ((G%isc-G%isd < 3) .or. (G%isc-G%isd < 3)) call MOM_error(FATAL, &
+    if ((G%isc-G%isd < 3) .or. (G%jsc-G%jsd < 3)) call MOM_error(FATAL, &
           "The minimum halo size is 3 when a Leith viscosity is being used.")
   else
     js_vort = js-2 ; je_vort = Jeq+1 ; is_vort = is-2 ; ie_vort = Ieq+1
@@ -2266,7 +2266,7 @@ subroutine hor_visc_Leith_grad(G, GV, US, CS, VarMix, nkk, ksb, kke, is, ie, &
     DX_dyBu = G%dxBu(I,J) * G%IdyBu(I,J)
 
     Del2vort_q(I,J,kk) = DY_dxBu * ((vort_xy_dx(i+1,J,kk) * G%IdyCv(i+1,J)) - (vort_xy_dx(i,J,kk) * G%IdyCv(i,J))) + &
-                      DX_dyBu * ((vort_xy_dy(I,j+1,kk) * G%IdyCu(I,j+1)) - (vort_xy_dy(I,j,kk) * G%IdyCu(I,j)))
+                      DX_dyBu * ((vort_xy_dy(I,j+1,kk) * G%IdxCu(I,j+1)) - (vort_xy_dy(I,j,kk) * G%IdxCu(I,j)))
   enddo ; enddo ; enddo
   ! endif
 
