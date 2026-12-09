@@ -39,6 +39,7 @@ use MOM_unit_scaling,     only : unit_scale_type
 use MOM_variables,        only : thermo_var_ptrs
 use MOM_verticalGrid,     only : verticalGrid_type
 use MOM_domains,          only : get_domain_extent, clone_MOM_domain
+use regrid_consts,        only : coordinateMode
 
 implicit none ; private
 
@@ -208,6 +209,15 @@ type, private :: diag_type
                             !! It can be used to determine the downsample algorithm
 end type diag_type
 
+!> Deferred snapshot and dirty flags for lazy intensive diagnostic target-grid updates
+type, private :: diag_lazy_remap_ctrl
+  logical, dimension(:), allocatable :: dirty     !< True when intensive target grid needs updating
+  real, dimension(:,:,:), allocatable :: h_snap   !< Deferred intensive thickness snapshot [H ~> m or kg m-2]
+  real, dimension(:,:,:), allocatable :: dz_snap  !< Deferred intensive vertical extent snapshot [Z ~> m]
+  real, dimension(:,:,:), allocatable :: T_snap   !< Deferred intensive temperature snapshot [C ~> degC]
+  real, dimension(:,:,:), allocatable :: S_snap   !< Deferred intensive salinity snapshot [S ~> ppt]
+end type diag_lazy_remap_ctrl
+
 !> Container for down sampling information
 type diagcs_dsamp
   integer :: isc !< The start i-index of cell centers within the computational domain
@@ -324,7 +334,7 @@ type, public :: diag_ctrl
   !> Number of diagnostic vertical coordinates (remapped)
   integer :: num_diag_coords
   !> Control structure for each possible coordinate
-  type(diag_remap_ctrl), dimension(:), allocatable :: diag_remap_cs
+  type(diag_remap_ctrl), dimension(:), pointer :: diag_remap_cs => null()
   type(diag_grid_storage) :: diag_grid_temp !< Stores the remapped diagnostic grid
   logical :: diag_grid_overridden = .false. !< True if the diagnostic grids have been overriden
 
@@ -346,6 +356,9 @@ type, public :: diag_ctrl
   type(ocean_grid_type), pointer :: G => null()  !< The ocean grid type
   type(verticalGrid_type), pointer :: GV => null()  !< The model's vertical ocean grid
   type(unit_scale_type), pointer :: US => null() !< A dimensional unit scaling type
+  ! Once diag_mediator_close_registration allocates lazy_remap, callers must invoke
+  ! ensure_remap_grid_intensive(diag_cs, m) before reading diag_remap_cs(m)%h.
+  type(diag_lazy_remap_ctrl), pointer :: lazy_remap => null() !< Deferred intensive remap state
 
   !> The volume cell measure (special diagnostic) manager id
   integer :: volume_cell_measure_dm_id = -1
@@ -812,6 +825,7 @@ subroutine set_masks_for_axes(G, diag_cs)
   integer :: c, nk, i, j, k
   type(axes_grp), pointer :: axes => NULL(), h_axes => NULL() ! Current axes, for convenience
 
+  ! Called during init before diag_mediator_close_registration enables lazy_remap.
   do c=1, diag_cs%num_diag_coords
     ! This vertical coordinate has been configured so can be used.
     if (diag_remap_axes_configured(diag_cs%diag_remap_cs(c))) then
@@ -1707,6 +1721,7 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h)
       if (id_clock_diag_remap>0) call cpu_clock_end(id_clock_diag_remap)
     elseif (diag%axes%needs_remapping) then
       ! Remap this field to another vertical coordinate.
+      call ensure_remap_grid_intensive(diag_cs, diag%axes%vertical_coordinate_number)
       if (present(mask)) then
         call MOM_error(FATAL,"post_data_3d: no mask for regridded field.")
       endif
@@ -1736,6 +1751,7 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h)
       if (id_clock_diag_remap>0) call cpu_clock_end(id_clock_diag_remap)
     elseif (diag%axes%needs_interpolating) then
       ! Interpolate this field to another vertical coordinate.
+      call ensure_remap_grid_intensive(diag_cs, diag%axes%vertical_coordinate_number)
       if (present(mask)) then
         call MOM_error(FATAL,"post_data_3d: no mask for regridded field.")
       endif
@@ -2158,6 +2174,7 @@ subroutine post_xy_average(diag_cs, diag, field)
     call assert(IMPLIES(.not. diag%axes%is_layer, nz == remap_nz+1), &
               'post_xy_average: interface field dimension mismatch.')
 
+    call ensure_remap_grid_intensive(diag_cs, coord)
     call horizontally_average_diag_field(diag_cs%G, diag_cs%GV, &
                                          diag_cs%diag_remap_cs(coord)%h, &
                                          staggered_in_x, staggered_in_y, &
@@ -3853,6 +3870,19 @@ subroutine diag_update_remap_grids(diag_cs, alt_h, alt_T, alt_S, update_intensiv
     call thickness_to_dz(h_diag, diag_cs%tv, dz_diag, diag_cs%G, diag_cs%GV, diag_cs%US, halo_size=1)
   endif
 
+  if (update_intensive_local .and. associated(diag_cs%lazy_remap)) then
+    diag_cs%lazy_remap%h_snap(:,:,:) = h_diag(:,:,:)
+    if (allocated(diag_cs%lazy_remap%dz_snap)) diag_cs%lazy_remap%dz_snap(:,:,:) = dz_diag(:,:,:)
+    if (allocated(diag_cs%lazy_remap%T_snap)) then
+      diag_cs%lazy_remap%T_snap(:,:,:) = T_diag(:,:,:)
+      diag_cs%lazy_remap%S_snap(:,:,:) = S_diag(:,:,:)
+    endif
+    do m=1, diag_cs%num_diag_coords
+      diag_cs%lazy_remap%dirty(m) = diag_remap_axes_configured(diag_cs%diag_remap_cs(m))
+    enddo
+    update_intensive_local = .false.
+  endif
+
   if (update_intensive_local) then
     do m=1, diag_cs%num_diag_coords
       if (diag_cs%diag_remap_cs(m)%Z_based_coord) then
@@ -3960,14 +3990,36 @@ subroutine diag_mediator_close_registration(diag_CS)
   type(diag_ctrl), intent(inout) :: diag_CS !< Structure used to regulate diagnostic output
 
   integer :: i
+  logical :: any_configured, need_dz, need_TS
 
   if (diag_CS%available_diag_doc_unit > -1) then
     close(diag_CS%available_diag_doc_unit) ; diag_CS%available_diag_doc_unit = -2
   endif
 
+  any_configured = .false. ; need_dz = .false. ; need_TS = .false.
   do i=1, diag_cs%num_diag_coords
     call diag_remap_diag_registration_closed(diag_cs%diag_remap_cs(i))
+    if (diag_remap_axes_configured(diag_cs%diag_remap_cs(i))) then
+      any_configured = .true.
+      if (diag_cs%diag_remap_cs(i)%Z_based_coord) need_dz = .true.
+      if (diag_cs%diag_remap_cs(i)%vertical_coord == coordinateMode('RHO')) need_TS = .true.
+    endif
   enddo
+  if (any_configured .and. .not. associated(diag_cs%lazy_remap)) then
+    allocate(diag_cs%lazy_remap)
+    allocate(diag_cs%lazy_remap%dirty(diag_cs%num_diag_coords), source=.false.)
+    allocate(diag_cs%lazy_remap%h_snap(diag_cs%G%isd:diag_cs%G%ied,diag_cs%G%jsd:diag_cs%G%jed, &
+                                       diag_cs%GV%ke), source=0.0)
+    if (need_dz) &
+      allocate(diag_cs%lazy_remap%dz_snap(diag_cs%G%isd:diag_cs%G%ied,diag_cs%G%jsd:diag_cs%G%jed, &
+                                          diag_cs%GV%ke), source=0.0)
+    if (need_TS) then
+      allocate(diag_cs%lazy_remap%T_snap(diag_cs%G%isd:diag_cs%G%ied,diag_cs%G%jsd:diag_cs%G%jed, &
+                                         diag_cs%GV%ke), source=0.0)
+      allocate(diag_cs%lazy_remap%S_snap(diag_cs%G%isd:diag_cs%G%ied,diag_cs%G%jsd:diag_cs%G%jed, &
+                                         diag_cs%GV%ke), source=0.0)
+    endif
+  endif
 
 end subroutine diag_mediator_close_registration
 
@@ -4007,6 +4059,7 @@ subroutine diag_mediator_end(time, diag_CS, end_diag_manager)
   enddo
 
   deallocate(diag_cs%diags)
+  if (associated(diag_cs%lazy_remap)) deallocate(diag_cs%lazy_remap)
 
   do i=1, diag_cs%num_diag_coords
     call diag_remap_end(diag_cs%diag_remap_cs(i))
@@ -4080,6 +4133,7 @@ subroutine diag_mediator_end(time, diag_CS, end_diag_manager)
     deallocate(diag_cs%remap_axesCui)
     deallocate(diag_cs%remap_axesCvL)
     deallocate(diag_cs%remap_axesCvi)
+    if (associated(diag_cs%diag_remap_cs)) deallocate(diag_cs%diag_remap_cs)
   endif
 
   do dl=1, diag_cs%num_diag_dsamp_levels
@@ -4271,8 +4325,10 @@ subroutine diag_copy_diag_to_storage(grid_storage, h_state, diag)
 
   grid_storage%h_state(:,:,:) = h_state(:,:,:)
   do m = 1,grid_storage%num_diag_coords
-    if (diag%diag_remap_cs(m)%nz > 0) &
+    if (diag%diag_remap_cs(m)%nz > 0) then
+      call ensure_remap_grid_intensive(diag, m)
       grid_storage%diag_grids(m)%h(:,:,:) = diag%diag_remap_cs(m)%h(:,:,:)
+    endif
   enddo
 
 end subroutine diag_copy_diag_to_storage
@@ -4289,8 +4345,10 @@ subroutine diag_copy_storage_to_diag(diag, grid_storage)
 
   diag%diag_grid_overridden = .true.
   do m = 1,grid_storage%num_diag_coords
-    if (diag%diag_remap_cs(m)%nz > 0) &
+    if (diag%diag_remap_cs(m)%nz > 0) then
       diag%diag_remap_cs(m)%h(:,:,:) = grid_storage%diag_grids(m)%h(:,:,:)
+      if (associated(diag%lazy_remap)) diag%lazy_remap%dirty(m) = .false.
+    endif
   enddo
 
 end subroutine diag_copy_storage_to_diag
@@ -4305,8 +4363,10 @@ subroutine diag_save_grids(diag)
   if (diag%num_diag_coords < 1) return
 
   do m = 1,diag%num_diag_coords
-    if (diag%diag_remap_cs(m)%nz > 0) &
+    if (diag%diag_remap_cs(m)%nz > 0) then
+      call ensure_remap_grid_intensive(diag, m)
       diag%diag_grid_temp%diag_grids(m)%h(:,:,:) = diag%diag_remap_cs(m)%h(:,:,:)
+    endif
   enddo
 
 end subroutine diag_save_grids
@@ -4322,11 +4382,42 @@ subroutine diag_restore_grids(diag)
 
   diag%diag_grid_overridden = .false.
   do m = 1,diag%num_diag_coords
-    if (diag%diag_remap_cs(m)%nz > 0) &
+    if (diag%diag_remap_cs(m)%nz > 0) then
       diag%diag_remap_cs(m)%h(:,:,:) = diag%diag_grid_temp%diag_grids(m)%h(:,:,:)
+      if (associated(diag%lazy_remap)) diag%lazy_remap%dirty(m) = .false.
+    endif
   enddo
 
 end subroutine diag_restore_grids
+
+!> Rebuild a deferred intensive diagnostic target grid before reading diag_remap_cs(coord)%h.
+subroutine ensure_remap_grid_intensive(diag_cs, coord)
+  type(diag_ctrl), intent(in) :: diag_cs !< Diagnostics control structure
+  integer,         intent(in) :: coord   !< Coordinate index in diag_remap_cs
+  ! Local variables
+  real, dimension(:,:,:), pointer :: h_src ! Thickness or vertical extent snapshot [H ~> m or kg m-2] or [Z ~> m]
+  real, dimension(:,:,:), pointer :: T_src ! Temperature snapshot or non-RHO placeholder [C ~> degC]
+  real, dimension(:,:,:), pointer :: S_src ! Salinity snapshot or non-RHO placeholder [S ~> ppt]
+
+  if (.not. associated(diag_cs%lazy_remap)) return
+  if (diag_cs%lazy_remap%dirty(coord)) then
+    if (id_clock_diag_grid_updates>0) call cpu_clock_begin(id_clock_diag_grid_updates)
+    h_src => diag_cs%lazy_remap%h_snap
+    if (diag_cs%diag_remap_cs(coord)%Z_based_coord) h_src => diag_cs%lazy_remap%dz_snap
+    if (allocated(diag_cs%lazy_remap%T_snap)) then
+      T_src => diag_cs%lazy_remap%T_snap
+      S_src => diag_cs%lazy_remap%S_snap
+    else
+      ! Coordinates that never read T or S in diag_remap_update point to h_src so dummy args stay associated.
+      T_src => h_src
+      S_src => h_src
+    endif
+    call diag_remap_update(diag_cs%diag_remap_cs(coord), diag_cs%G, diag_cs%GV, diag_cs%US, h_src, &
+                           T_src, S_src, diag_cs%eqn_of_state, diag_cs%diag_remap_cs(coord)%h)
+    diag_cs%lazy_remap%dirty(coord) = .false.
+    if (id_clock_diag_grid_updates>0) call cpu_clock_end(id_clock_diag_grid_updates)
+  endif
+end subroutine ensure_remap_grid_intensive
 
 !> Deallocates the fields in the remapping fields container
 subroutine diag_grid_storage_end(grid_storage)
