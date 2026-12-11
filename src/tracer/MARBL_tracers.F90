@@ -942,28 +942,22 @@ subroutine register_MARBL_tracer_segments(CS, GV, OBC, tr_Reg, param_file)
   character(len=256) :: obc_src_file_name            !< Extracted filename for this tracer's OBC data
   character(len=256) :: obc_src_field_name           !< Extracted field name within the file
   character(len=512) :: varstr                       !< OBC_DATA_<tracer> entry, empty if not set
-  character(len=1024) :: missing                     !< Names of tracers with no OBC_DATA_<tracer> entry
   integer            :: m                             !< Loop index over MARBL tracers
-  integer            :: n_found                       !< Number of tracers with an OBC_DATA_<tracer> entry
 
   if (.NOT. associated(OBC)) return
 
-  ! MARBL tracers use OBC data when OBC_DATA_<tracer> entries are given, and then every tracer needs one.
-  n_found = 0 ; missing = ''
+  ! MARBL tracers use OBC data if any OBC_DATA_<tracer> entry is given; get_marbl_obc_params
+  ! then fails on the first tracer without one.
   do m = 1, CS%ntr
     varstr = ''
     call get_param(param_file, 'MARBL_tracers', 'OBC_DATA_'//trim(CS%tracer_data(m)%var_name), varstr, &
                    default='', do_not_log=.true.)
     if (len_trim(varstr) > 0) then
-      n_found = n_found + 1
-    else
-      missing = trim(missing)//' '//trim(CS%tracer_data(m)%var_name)
+      CS%use_obc_data = .true.
+      exit
     endif
   enddo
-  if (n_found == 0) return
-  if (n_found < CS%ntr) call MOM_error(FATAL, "register_MARBL_tracer_segments: OBC_DATA_<tracer> is set "//&
-       "for some MARBL tracers but missing for:"//trim(missing))
-  CS%use_obc_data = .true.
+  if (.not. CS%use_obc_data) return
 
   ! Loop over all MARBL tracers and register the corresponding OBC segments.
   do m = 1, CS%ntr
