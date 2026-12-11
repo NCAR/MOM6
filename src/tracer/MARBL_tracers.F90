@@ -145,8 +145,8 @@ type, public :: MARBL_tracers_CS ; private
 
   type(vardesc), allocatable :: tr_desc(:) !< Descriptions and metadata for the tracers
   logical :: tracers_may_reinit            !< If true the tracers may be initialized if not found in a restart file
-  logical :: use_obc_data = .false.        !< If true, MARBL tracers read open boundary data from
-                                           !! OBC_DATA_<tracer> entries
+  logical :: use_obc_data = .false.        !< True if OBC_DATA_<tracer> entries are given, so
+                                           !! MARBL tracers read open boundary data
 
   character(len=256) :: fe_interior_source_file  !< name of [netCDF] file containing iron sediment and vent sources
   character(len=32) :: fe_source_sed_name        !< name of iron sediment source variable in fe_interior_source_file
@@ -916,7 +916,7 @@ subroutine get_marbl_obc_params(varname, param_file, obc_src_file_name, obc_src_
   varstr = ''
   call get_param(param_file, 'MARBL_tracers', 'OBC_DATA_'//trim(varname), varstr, &
        "The file and field holding open boundary data for MARBL tracer "//trim(varname)// &
-       ", as file.nc(field).", fail_if_missing=.true.)
+       ", as file.nc(field). Give it for every MARBL tracer or for none.", fail_if_missing=.true.)
 
   ! Split "file.nc(field)" into its file name and field name.
   i1 = index(varstr, '(')
@@ -941,14 +941,29 @@ subroutine register_MARBL_tracer_segments(CS, GV, OBC, tr_Reg, param_file)
 
   character(len=256) :: obc_src_file_name            !< Extracted filename for this tracer's OBC data
   character(len=256) :: obc_src_field_name           !< Extracted field name within the file
+  character(len=512) :: varstr                       !< OBC_DATA_<tracer> entry, empty if not set
+  character(len=1024) :: missing                     !< Names of tracers with no OBC_DATA_<tracer> entry
   integer            :: m                             !< Loop index over MARBL tracers
+  integer            :: n_found                       !< Number of tracers with an OBC_DATA_<tracer> entry
 
   if (.NOT. associated(OBC)) return
 
-  call get_param(param_file, 'MARBL_tracers', "MARBL_TRACERS_USE_OBC_DATA", CS%use_obc_data, &
-       "If true, MARBL tracers use open boundary data, read from an OBC_DATA_<tracer> "//&
-       "entry for every MARBL tracer.", default=.false.)
-  if (.not. CS%use_obc_data) return
+  ! MARBL tracers use OBC data when OBC_DATA_<tracer> entries are given, and then every tracer needs one.
+  n_found = 0 ; missing = ''
+  do m = 1, CS%ntr
+    varstr = ''
+    call get_param(param_file, 'MARBL_tracers', 'OBC_DATA_'//trim(CS%tracer_data(m)%var_name), varstr, &
+                   default='', do_not_log=.true.)
+    if (len_trim(varstr) > 0) then
+      n_found = n_found + 1
+    else
+      missing = trim(missing)//' '//trim(CS%tracer_data(m)%var_name)
+    endif
+  enddo
+  if (n_found == 0) return
+  if (n_found < CS%ntr) call MOM_error(FATAL, "register_MARBL_tracer_segments: OBC_DATA_<tracer> is set "//&
+       "for some MARBL tracers but missing for:"//trim(missing))
+  CS%use_obc_data = .true.
 
   ! Loop over all MARBL tracers and register the corresponding OBC segments.
   do m = 1, CS%ntr
