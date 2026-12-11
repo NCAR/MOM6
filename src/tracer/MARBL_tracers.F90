@@ -145,6 +145,8 @@ type, public :: MARBL_tracers_CS ; private
 
   type(vardesc), allocatable :: tr_desc(:) !< Descriptions and metadata for the tracers
   logical :: tracers_may_reinit            !< If true the tracers may be initialized if not found in a restart file
+  logical :: use_obc_data = .false.        !< If true, MARBL tracers read open boundary data from
+                                           !! OBC_DATA_<tracer> entries
 
   character(len=256) :: fe_interior_source_file  !< name of [netCDF] file containing iron sediment and vent sources
   character(len=32) :: fe_source_sed_name        !< name of iron sediment source variable in fe_interior_source_file
@@ -906,55 +908,47 @@ subroutine get_marbl_obc_params(varname, param_file, obc_src_file_name, obc_src_
   character(len=256), intent(out) :: obc_src_file_name    !< Parsed file name containing tracer OBC data
   character(len=256), intent(out) :: obc_src_field_name   !< Parsed field name inside that file
 
-# include "version_variable.h"
-
-  character(len=*), parameter :: sub_name = 'get_marbl_obc_params'
   character(len=512)            :: varstr    !< Full string from parameter file (e.g., "file.nc(tracer)")
   integer                       :: i1, i2    !< Indices for locating parentheses
 
-  !-----------------------------------------------------------------------
-  ! Retrieve the OBC_DATA entry for this MARBL tracer.
-  ! Example entry format:
-  !     OBC_DATA_<varname> = file.nc(tracer_name)
-  !-----------------------------------------------------------------------
-  call get_param(param_file, 'MARBL_tracers', 'OBC_DATA_' // varname, varstr)
+  ! Retrieve the OBC_DATA entry for this MARBL tracer, of the form
+  !     OBC_DATA_<varname> = file.nc(field_name)
+  varstr = ''
+  call get_param(param_file, 'MARBL_tracers', 'OBC_DATA_'//trim(varname), varstr, &
+       "The file and field holding open boundary data for MARBL tracer "//trim(varname)// &
+       ", as file.nc(field).", fail_if_missing=.true.)
 
-  !-----------------------------------------------------------------------
-  ! Parse the returned string:
-  !   varstr = "filename.nc(fieldname)"
-  ! Extract:
-  !   - filename.nc  → obc_src_file_name
-  !   - fieldname    → obc_src_field_name
-  !
-  ! Using index instead of extract_word().
-  !-----------------------------------------------------------------------
+  ! Split "file.nc(field)" into its file name and field name.
   i1 = index(varstr, '(')
-  i2 = index(varstr, ')')
+  i2 = index(varstr, ')', back=.true.)
+  if (i1 < 2 .or. i2 < i1+2) call MOM_error(FATAL, "get_marbl_obc_params: OBC_DATA_"// &
+       trim(varname)//' = "'//trim(varstr)//'" must have the form file.nc(field)')
 
-  obc_src_file_name  = trim(varstr(1:i1-1))
-  obc_src_field_name = trim(varstr(i1+1:i2-1))
+  obc_src_file_name  = adjustl(varstr(1:i1-1))
+  obc_src_field_name = varstr(i1+1:i2-1)
 
 end subroutine get_marbl_obc_params
 
 !> Register OBC segments for MARBL tracers.
 !! Each MARBL tracer can have OBC data specified in a parameter file, and this
 !! routine reads that mapping and registers the segments with the OBC system (using generic tracers).
-subroutine register_MARBL_tracer_segments(CS, GV, tr_Reg, param_file, OBC)
+subroutine register_MARBL_tracer_segments(CS, GV, OBC, tr_Reg, param_file)
   type(MARBL_tracers_CS),   pointer    :: CS         !< Control structure for MARBL tracer configuration
   type(verticalGrid_type),  intent(in) :: GV         !< Ocean vertical grid structure
+  type(ocean_OBC_type),     pointer    :: OBC        !< Open boundary condition structure
   type(tracer_registry_type), pointer :: tr_Reg      !< Tracer advection/diffusion registry
   type(param_file_type),    intent(in) :: param_file !< Runtime parameter file accessor
-  type(ocean_OBC_type),     pointer    :: OBC        !< Open boundary condition structure
 
   character(len=256) :: obc_src_file_name            !< Extracted filename for this tracer's OBC data
   character(len=256) :: obc_src_field_name           !< Extracted field name within the file
   integer            :: m                             !< Loop index over MARBL tracers
 
-# include "version_variable.h"
-
-  character(len=128), parameter :: sub_name = 'register_MARBL_tracer_segments'
-
   if (.NOT. associated(OBC)) return
+
+  call get_param(param_file, 'MARBL_tracers', "MARBL_TRACERS_USE_OBC_DATA", CS%use_obc_data, &
+       "If true, MARBL tracers use open boundary data, read from an OBC_DATA_<tracer> "//&
+       "entry for every MARBL tracer.", default=.false.)
+  if (.not. CS%use_obc_data) return
 
   ! Loop over all MARBL tracers and register the corresponding OBC segments.
   do m = 1, CS%ntr
@@ -1391,7 +1385,7 @@ subroutine initialize_MARBL_tracers(restart, day, G, GV, US, h, param_file, diag
     end select
   endif
 
-  if (associated(OBC) .and. .NOT. restart) then
+  if (CS%use_obc_data .and. .NOT. restart) then
     do m=1,CS%ntr
         call fill_obgc_segments(G, GV, OBC, CS%tracer_data(m)%tr, CS%tracer_data(m)%var_name)
     enddo
